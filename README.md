@@ -1,7 +1,11 @@
-# PINN 3D Transiente para Escoamento ao Redor de Cilindro Aquecido
+# PINN para Escoamento de Vento no Telescópio Gigante de Magalhães (GMT)
 
-> Trabalho de Conclusão de Curso — Engenharia e Ciência d Computação, Instituto Mauá de Tecnologia (IMT)
-> Validação metodológica de Physics-Informed Neural Networks (PINN) contra ground-truth de CFD para escoamento externo 3D transiente.
+> **Trabalho de Conclusão de Curso** — Ciência da Computação e Engenharia de Controle e Automação, Centro Universitário do Instituto Mauá de Tecnologia (IMT)
+>
+> **Autores:** Konrad Souza Friedrich · Taynah Tamie Masunaga Saito · Thiago Correa e Silva de Moraes · Yasmin Pacheco Gil Bonilha
+> **Orientadores:** Prof. Dr. Eduardo Lobo Lustosa Cabral · Prof. Dr. Rodrigo Alvite Romano
+
+Avaliação de **Physics-Informed Neural Networks (PINNs)** como modelo substituto (*surrogate*) de simulações CFD para o escoamento de vento sobre a estrutura do GMT. A rede recebe `(x, y, z, t)` e retorna seis campos — `(u, v, w, P, k, ω)` — treinando simultaneamente com dados de uma simulação URANS **k-ω SST** e com os resíduos das equações governantes.
 
 ---
 
@@ -9,230 +13,319 @@
 
 - [Visão Geral](#visão-geral)
 - [Resultados Principais](#resultados-principais)
-- [Estrutura do Repositório](#estrutura-do-repositório)
-- [Configuração CFD](#configuração-cfd)
+- [Evolução do Projeto: do Laminar ao Turbulento](#evolução-do-projeto-do-laminar-ao-turbulento)
+- [Caso de Referência (CFD k-ω SST)](#caso-de-referência-cfd-k-ω-sst)
+- [Formulação Física](#formulação-física)
 - [Arquitetura da PINN](#arquitetura-da-pinn)
+- [Função de Custo](#função-de-custo)
+- [Modelo EMA](#modelo-ema-média-móvel-exponencial-dos-pesos)
+- [Treinamento](#treinamento)
+- [Estrutura do Repositório](#estrutura-do-repositório)
 - [Como Reproduzir](#como-reproduzir)
 - [Acesso aos Dados](#acesso-aos-dados)
 - [Limitações Conhecidas](#limitações-conhecidas)
+- [Trabalhos Futuros](#trabalhos-futuros)
+- [Fase 1 — Validação Laminar (arquivo)](#fase-1--validação-laminar-arquivo)
 - [Referências](#referências)
 
 ---
 
 ## Visão Geral
 
-Este repositório contém a implementação completa e os resultados da validação metodológica de uma Physics-Informed Neural Network (PINN) treinada para reproduzir o escoamento 3D transiente ao redor de um cilindro vertical em um domínio do tipo túnel de vento. O trabalho usa simulação CFD de alta resolução como ground-truth e a rede aprende as variáveis primitivas `(u, v, w, P)` em função das coordenadas espaço-temporais `(x, y, z, t)`.
+O Telescópio Gigante de Magalhães (GMT), em construção no Observatório Las Campanas (Chile), depende de sistemas de controle mecânico e óptico que mantêm a precisão de apontamento mesmo sob perturbações externas. Uma das principais é o vento ao redor da estrutura e da cúpula, que induz vibrações, variações de carga aerodinâmica e distúrbios no apontamento. Simulações CFD por volumes finitos capturam esses efeitos com alta fidelidade, mas com custo computacional elevado — cada nova geometria ou condição de vento exige uma nova simulação.
 
-**Caso de aplicação.** A geometria é inspirada em estruturas alvo de engenharia eólica e astronômica (cilindro vertical em escoamento atmosférico). A escolha proposital de regime laminar — não realista para o número de Reynolds do problema — permite isolar e validar a pipeline metodológica sem interferência de modelos de turbulência, priorizando reprodutibilidade arquitetural sobre fidelidade fenomenológica.
+Este repositório avalia **PINNs** como modelo substituto dessas simulações. A rede aprende com duas fontes ao mesmo tempo: os dados de uma simulação URANS e os **resíduos das equações governantes** (continuidade, quantidade de movimento, transporte de `k` e de `ω`), nos pontos de colocação. Uma vez treinada, a inferência leva **segundos**, contra dias de uma simulação CFD.
 
-**Configuração física**
+**O que há de novo nesta versão (2º semestre — fase final):**
 
-| Parâmetro | Valor |
-|---|---|
-| Domínio computacional | 280 × 700 × 190 m |
-| Diâmetro do cilindro D | 54 m |
-| Altura do cilindro H | 65 m |
-| Posição do cilindro (base) | (140, 200, 0) m |
-| Velocidade do escoamento V∞ | 17 m/s (+Y) |
-| Densidade ρ | 1.225 kg/m³ |
-| Viscosidade μ | 1.789×10⁻⁵ Pa·s |
-| Reynolds Re = ρV∞D/μ | ≈ 6.3×10⁸ |
-| Regime numérico adotado | Laminar (escolha metodológica) |
-| Tempo simulado | 100 s, Δt = 0.1 s, 1000 snapshots |
+| | Fase 1 — laminar (1º sem.) | **Fase 2 — turbulenta (2º sem., versão final)** |
+|---|---|---|
+| Física do CFD | Navier-Stokes laminar (escolha metodológica) | **URANS + k-ω SST** com funções de parede |
+| Saídas da rede | `u, v, w, P` | **`u, v, w, P, ln k, ln ω`** |
+| Resíduos na loss | Continuidade + 3 de momento | Continuidade + 3 de momento URANS (μ_ef = μ + μ_t) + **transporte de k e ω** |
+| Ativação | `tanh` (MLP residual) | **SIREN** — `sin(ω₀(Wx+b))`, ω₀ = 10 |
+| Estimador final | Pesos da rede de treino | **Média móvel exponencial dos pesos (EMA, β = 0,999)** |
+| Hard constraints | Com artefato na aresta do cilindro | **Com correção da aresta** (`CYL_RIM_FIX`) e BC de `k`, `ω` no inlet |
+| Treino | ~1.000 épocas | **50.000 épocas × 100 passos (~20,5 dias, 1× A40)** |
+| Erro em t = 100 s (validação) | r(P) = 0,996; MAE(\|V\|) = 0,41 m/s | **r(P) = 0,9996; MAE(\|V\|) = 0,24 m/s; MAP 1,4–9,7%** |
 
 ---
 
 ## Resultados Principais
 
-A versão final da PINN (pasta `pinn_d_banca_sem1`) atinge correlação `r > 0.96` em todas as componentes de velocidade e `r = 0.996` em pressão contra o último snapshot do CFD (t = 100s), avaliada sobre 213.146 pontos de um domínio 3D.
+Avaliação no instante **t = 100 s** — que pertence ao conjunto de validação (não visto no treino) — sobre **todas as 211.579 células** da malha. Modelo: **EMA no melhor checkpoint (época 49.200)**.
 
-### Métricas finais — modelo `pinn_d_banca_sem1` (z-score isotrópico, arquitetura 512)
+A métrica principal é o **MAP** (erro absoluto médio percentual): o MAE dividido pela média de |variável| no CFD. Diferente do MAPE ponto a ponto, não degenera em variáveis com média próxima de zero (`u`, `w`, pressão manométrica).
 
-Avaliação em t = 100s, n = 213.146 pontos:
+| Variável | MAE (EMA) | MAP (EMA) | MAP (rede de treino) | R² | r |
+|---|---|---|---|---|---|
+| `u` | 0,132 m/s | 5,0 % | 5,0 % | 0,9964 | 0,9982 |
+| `v` | 0,233 m/s | 1,5 % | 1,5 % | 0,9958 | 0,9979 |
+| `w` | 0,108 m/s | 9,7 % | 9,3 % | 0,9879 | 0,9941 |
+| \|V\| | 0,237 m/s | 1,4 % | 1,5 % | 0,9920 | 0,9961 |
+| `P` | 1,44 Pa | 2,7 % | 2,8 % | 0,9992 | 0,9996 |
+| `k` | 0,106 m²/s² | 7,2 % | 6,8 % | 0,9907 | 0,9954 |
+| `ω` | 1,21 s⁻¹ | 5,2 % | 5,1 % | 0,9965 | 0,9983 |
 
-| Var | MAE | RMSE | Bias | r | R² | Acc(10%) | Acc(20%) |
-|---|---|---|---|---|---|---|---|
-| u | 0.29 m/s | 0.67 m/s | +0.016 | 0.986 | 0.971 | 96.4% | 99.2% |
-| v | 0.43 m/s | 0.89 m/s | +0.031 | 0.993 | 0.986 | 94.5% | 98.5% |
-| w | 0.25 m/s | 0.60 m/s | −0.010 | 0.965 | 0.929 | 97.1% | 99.4% |
-| \|V\| | 0.41 m/s | 0.80 m/s | +0.045 | 0.990 | 0.979 | 94.9% | 99.0% |
-| P | 2.89 Pa | 6.66 Pa | +0.205 | 0.996 | 0.993 | 97.2% | 99.3% |
+<sub>MAP da rede de treino no seu próprio melhor checkpoint (época 49.850). Métricas completas, incluindo escalas log₁₀ para k, ω e ν_t, em `2o semestre/.../inferencia_ema1_ema/summary/final_metrics_snapshot.csv`.</sub>
 
-A coluna **Acc(X%)** representa o percentual de pontos com erro absoluto inferior a X% da escala física do problema (V∞ = 17 m/s para velocidades; ½ρV∞² ≈ 177 Pa para pressão).
+**Leitura dos números:**
 
-### Evolução metodológica
+- Erro absoluto médio percentual entre **1,4 % e 9,7 %** para velocidade e pressão, e **abaixo de 7,5 %** para `k` e `ω` — resultado-resumo do trabalho.
+- O maior erro relativo é o de `w` (9,7 %), por ter magnitude típica pequena: em termos absolutos, seu MAE (0,11 m/s) é o **menor** entre as componentes de velocidade.
+- A pressão tem MAE de 1,44 Pa numa faixa de aproximadamente −460 a +200 Pa (r = 0,9996).
+- Entre os melhores checkpoints das duas redes, o MAP difere em **menos de 0,5 ponto percentual** em todas as variáveis. **O ganho do EMA está na estabilidade, não no melhor valor alcançado.**
 
-O repositório preserva duas versões do trabalho para fins de comparação metodológica:
+### Estabilidade: EMA × rede de treino
 
-| Versão | Normalização | Resultado |
+- O modelo EMA tem erro de validação menor que o da rede de treino **em todas as validações a partir da época 100** — em média **33 % menor**.
+- Nas últimas 10 mil épocas, a validação da rede de treino oscilou entre 0,024 e 0,064 (desvio de 19 % da média); a do EMA ficou entre 0,019 e 0,022 (3 %). **Na prática, o resultado deixa de depender da época de parada.**
+- Os termos de dados e de física caem mais de duas ordens de grandeza: de 11,4 e 97,6 na primeira época para 0,031 e 0,33 nas últimas mil.
+
+Figuras em `2o semestre/.../inferencia_ema1_best/`: scatter PINN × CFD, histogramas de erro, slices (y = 0 … 700 m; t = 10, 30, 58, 100 s), e slices da diferença EMA − rede de treino.
+
+---
+
+## Evolução do Projeto: do Laminar ao Turbulento
+
+O projeto avançou em duas fases, e o repositório preserva ambas.
+
+1. **Fase 1 — validação metodológica laminar** (raiz: `CFD/`, `pinn_codes/`, `pinn_results/`, `scripts/`). O CFD foi rodado propositalmente em regime laminar para isolar e validar a pipeline (normalização, hard constraints, amostragem estratificada, resíduos) sem a interferência de um modelo de turbulência. Essa fase resolveu as patologias de normalização da primeira versão (modo trivial em `u` e `w`, bias em `v`, cilindro deformado no espaço normalizado). Resumo em [Fase 1](#fase-1--validação-laminar-arquivo).
+
+2. **Fase 2 — escoamento turbulento k-ω SST** (pasta `2o semestre/`). O CFD passou a URANS k-ω SST; a PINN foi estendida para seis saídas e para os resíduos do SST na forma do Fluent; entraram as camadas SIREN e o modelo EMA. **Esta é a versão final do trabalho.**
+
+A transição foi feita como uma **sequência de rodadas de uma variável por vez**, documentada em `HANDOFF_treino_29-10_ema1.md`:
+
+| Rodada | Variável introduzida |
+|---|---|
+| `sst2` → `sst3` | CFD turbulento + teto de μ_t/μ elevado de 10⁵ para 10⁷ |
+| `sst3` → `siren1` | Camadas SIREN no lugar de `tanh` (só a ativação muda) |
+| `siren1` → `ema1` | Modelo EMA dos pesos para a inferência (só o estimador muda) |
+
+Principais decisões técnicas:
+
+- **ln k e ln ω como saídas.** `k` e `ω` variam várias ordens de grandeza (`ω` de O(1) no interior a O(10³–10⁴) junto às paredes). Prever o logaritmo deixa a saída numa escala tratável e garante positividade por construção.
+- **SIREN no lugar de `tanh`.** Ativações senoidais representam bem variações espaciais rápidas e têm derivadas suaves de qualquer ordem — necessário para as segundas derivadas dos termos difusivos do SST. `ω₀ = 10` (na versão laminar, `ω₀ = 30` fez o gradiente explodir).
+- **Teto de μ_t/μ elevado de 10⁵ para 10⁷ no CFD.** O teto padrão do Fluent era atingido em ~24 % das células da esteira — justamente onde a física interessa. A escala física da esteira (ν_t ≈ 4,6–9,2 m²/s, μ_t/μ ≈ 3–6×10⁵) fica acima do teto padrão. A simulação foi refeita com teto 10⁷, sem mudar mais nada.
+- **Validação pelo modelo EMA.** Com taxa de aprendizado constante, os pesos continuam oscilando; a média exponencial fornece um estimador estável sem alterar a otimização.
+
+---
+
+## Caso de Referência (CFD k-ω SST)
+
+### Geometria e escoamento
+
+O GMT é idealizado como um cilindro vertical sobre superfície horizontal, dentro de um domínio tipo túnel de vento.
+
+| Parâmetro | Valor |
+|---|---|
+| Domínio (x × y × z) | 280 × 700 × 190 m (escoamento em +y) |
+| Cilindro | D = 54 m, H = 65 m, base centrada em (140, 200, 0) m |
+| Velocidade de entrada V∞ | 17 m/s (+y) |
+| Fluido | ar, ρ = 1,225 kg/m³, μ = 1,7894×10⁻⁵ Pa·s |
+| Reynolds Re_D = ρV∞D/μ | ≈ 6,3×10⁷ (turbulento) |
+| Mach | < 0,3 (incompressível) |
+| Malha | 211.579 células poliédricas; refino no entorno do cilindro (BOI_C) e na esteira (BOI_T, prisma triangular) |
+| Tempo simulado | 100 s, Δt = 0,1 s (1.000 passos, ~2,4 travessias do domínio) |
+
+### Solver
+
+- **Software:** ANSYS Fluent 2025 R2, pressure-based, transiente implícito de 2ª ordem, acoplamento SIMPLE.
+- **Turbulência:** k-ω SST com funções de parede (`wall-omega-treatment = correlation`) e teto de μ_t/μ = 10⁷.
+- **Esquemas espaciais:** momento em MUSCL 3ª ordem; k e ω em Upwind de 2ª ordem.
+- **Execução:** cluster Mauá HPC, via journal TUI gerado por script.
+
+### Condições de contorno
+
+| Fronteira | Posição | Condição |
 |---|---|---|
-| `pinn_c_pre_banca` | Min-max anisotrópico (L_REF=700m, V_REF=V_max=28.8) | r(u)≈0, r(v)=0.33, r(P)=0.90, **bias em v = −9.5 m/s** |
-| `pinn_d_banca_sem1` | **z-score isotrópico + esquema híbrido nas saídas** | r(u)=0.986, r(v)=0.993, r(w)=0.965, r(P)=0.996, bias praticamente nulo |
+| Inlet | y = 0 | V_y = 17 m/s, V_x = V_z = 0; k = 1,084 m²/s² (TI = 5 %); ω = 7.419 s⁻¹ (μ_t/μ = 10) |
+| Faces laterais e topo | x = 0, x = 280, z = 190 | Paredes móveis: V_y = 17 m/s, V_x = V_z = 0 |
+| Outlet | y = 700 | P = 0 (manométrica) |
+| Solo | z = 0 | Não deslizamento |
+| Cilindro (lateral e topo) | — | Não deslizamento |
 
-A migração metodológica resolveu três patologias críticas presentes na versão `pinn_c_pre_banca`:
+### Dados exportados e convenções
 
-1. **Modo trivial em u e w** — a versão antiga colapsava para `u ≈ 0` e `w ≈ 0` por todo o domínio (r ≈ 0). A nova versão captura essas componentes com r ≥ 0.96.
-2. **Bias sistemático em v** — a versão antiga subestimava v sistematicamente em ~9 m/s (mais da metade da escala física). O bias na nova versão é < 0.03 m/s.
-3. **Cilindro distorcido no espaço normalizado** — a normalização anisotrópica deformava o cilindro circular em uma elipse de razão 3.16:1 no espaço de entrada da rede, comprometendo a `HardConstraintLayer`. O z-score isotrópico preserva a geometria circular.
+Exportação a cada passo de tempo: `t_00001.csv` … `t_01000.csv` (índice × 0,1 s = tempo físico). Cada arquivo tem 11 colunas separadas por vírgula:
 
-### Verificação de aprendizado real (não memorização)
+```
+cellnumber, x-coordinate, y-coordinate, z-coordinate,
+viscosity-turb, specific-diss-rate, turb-kinetic-energy,
+pressure, z-velocity, y-velocity, x-velocity
+```
 
-A documentação completa da verificação está no PDF `Material Suplementar Artigo/Materiais Suplementares.pdf`. Evidências centrais:
+Arquivos auxiliares: `static_mesh.csv` (coords, distância à parede, volume), `deriv/` (as 9 derivadas ∂u_i/∂x_j e `strain-rate-mag`), `wall/` (y⁺ e tensão de parede), `bc/` (k, ω, μ_t no inlet), `meta/` (transcript, report summary, `setup.cas.h5`).
 
-- **Generalização temporal uniforme:** 99 snapshots foram reservados para validação (nunca vistos no treino). O erro nesses snapshots é estatisticamente idêntico ao do conjunto de treino, indicando que a rede não decorou pares específicos.
-- **Loss de validação monotonicamente decrescente:** sem U-shape, sem divergência entre train e val loss ao longo de 1000 épocas — incompatível com overfitting/memorização.
-- **Resíduos das PDEs em pontos de collocation:** a continuidade e as três equações de momento são satisfeitas em pontos aleatórios sem rótulos. Como esses pontos não têm ground-truth para decorar, satisfazê-los exige aprender estrutura física.
-- **Hierarquia espacial dos erros consistente com a física:** os maiores erros estão exatamente onde a física é mais complexa (zona do cilindro, ponto de estagnação, esteira próxima), reduzindo monotonicamente para regiões de escoamento livre.
-- **Histogramas de erro centrados em zero:** as distribuições de erro de todas as componentes são simétricas e centradas na origem, sem viés sistemático — incompatível com colapso para um modo trivial.
-- **Estruturas físicas emergentes corretas:** a rede reproduz o ponto de estagnação a montante, a região de sucção e a esteira a jusante, padrões que não estão explícitos na loss e emergem do acoplamento entre dados e PDEs.
-- **Pressão correta sem condição de Dirichlet explícita:** r(P) ≈ 0.996 é obtido sem impor BC de pressão fixa, evidência de que o campo de pressão é inferido fisicamente a partir do acoplamento com o momento.
+> **Convenções medidas no dado.** Ignorá-las faz a PINN aprender a grandeza errada sem emitir erro:
+> - `pressure` é a **pressão modificada** p̃ = p + ⅔ρk, não a estática.
+> - `viscosity-turb` é a viscosidade turbulenta **dinâmica** μ_t [Pa·s], não ν_t.
+> - O limitador de cisalhamento do SST usa a taxa de deformação **S**, não a vorticidade Ω.
+> - `t_00001.csv` é a inicialização híbrida, não escoamento. A PINN pula esse arquivo e usa **999 instantes**.
+
+Por instante, são amostrados **48 mil pontos** (~23 % das células), de forma estratificada (42 % no entorno do cilindro e na esteira).
+
+---
+
+## Formulação Física
+
+Escoamento incompressível e isotérmico, modelado pelas equações médias de Reynolds transientes (URANS) com k-ω SST, na forma do Fluent:
+
+$$\nabla \cdot \vec V = 0$$
+
+$$\rho\left(\frac{\partial \vec V}{\partial t} + \vec V \cdot \nabla \vec V\right) = -\nabla \tilde P + \nabla \cdot \left[\mu_{ef}\left(\nabla \vec V + \nabla \vec V^{T}\right)\right]$$
+
+$$\rho\left(\frac{\partial k}{\partial t} + \vec V \cdot \nabla k\right) = \tilde P_k - \beta^{*}\rho k\omega + \nabla \cdot \left[(\mu + \sigma_k \mu_t)\nabla k\right]$$
+
+$$\rho\left(\frac{\partial \omega}{\partial t} + \vec V \cdot \nabla \omega\right) = \alpha\rho S^{2} - \beta\rho\omega^{2} + \nabla \cdot \left[(\mu + \sigma_\omega \mu_t)\nabla \omega\right] + 2(1-F_1)\frac{\rho\sigma_{\omega 2}}{\omega}\nabla k \cdot \nabla \omega$$
+
+$$\mu_t = \min\left(\frac{\rho k/\omega}{\max\left(1,\ S F_2/(a_1\omega)\right)},\ 10^{7}\mu\right), \qquad \tilde P_k = \min\left(\mu_t S^{2},\ 10\beta^{*}\rho k\omega\right)$$
+
+onde P̃ é a pressão manométrica modificada (inclui ⅔ρk), μ_ef = μ + μ_t, S é a magnitude da taxa de deformação, e F₁, F₂ são as funções de mistura do SST (dependem da distância à parede — na PINN, calculada analiticamente, com correlação 1,000000 contra o Fluent).
+
+Os resíduos são calculados por diferenciação automática e adimensionalizados por escalas físicas (V∞/D para continuidade, ρV∞²/D para momento, escalas de referência de k e ω para o transporte). Na primeira camada de células junto às paredes, onde o CFD usa funções de parede, os resíduos são mascarados.
+
+---
+
+## Arquitetura da PINN
+
+```
+(x, y, z, t)  ──z-score──►  [SIREN 512] × 6  ──linear──►  (ũ, ṽ, w̃, P̃, ln k̃, ln ω̃)
+                                                              │
+                                                    HardConstraintLayer
+                                                     (funções de distância)
+                                                              │
+                                                              ▼
+                                               (u, v, w, P, k, ω) com BCs exatas
+```
+
+| Item | Configuração |
+|---|---|
+| Tipo | MLP totalmente conectado com ativações senoidais (SIREN) |
+| Camadas ocultas | 6 × 512 neurônios, `sin(ω₀(Wx + b))`, ω₀ = 10, inicialização de Sitzmann et al. (2020) |
+| Camada de saída | Linear, inicialização de Glorot |
+| Parâmetros treináveis | ≈ 1,32 milhão (1.318.918) |
+| Entradas | `x, y, z` com z-score **isotrópico** (σ comum ≈ 101,3 m, que preserva a geometria circular do cilindro); `t` com z-score |
+| Saídas | `u, w`: escala fixa V_REF = 5 m/s · `v`, `P`: z-score · `ln(k + k_ε)` e `ln ω`: z-score |
+
+As constantes de normalização são medidas automaticamente no próprio dataset (`AUTO_NORM_STATS`) e gravadas no metadata do treino.
+
+### Imposição rígida das condições de contorno (hard constraints)
+
+A saída bruta passa por uma `HardConstraintLayer`, que a transforma analiticamente por funções de distância às fronteiras (Sun et al., 2020), de modo que as BCs são satisfeitas **por construção**: não deslizamento no solo e no cilindro; V_y = 17 m/s no inlet e nas paredes móveis; P = 0 no outlet; k e ω do inlet.
+
+**k e ω não são impostos nas paredes** — ali seus valores vêm do ajuste aos dados.
+
+Em relação à fase laminar, a camada ganhou a correção **`CYL_RIM_FIX`**: substitui o `smooth_max` na aresta superior do cilindro por um máximo exato entre as duas folgas normalizadas na mesma escala. Antes, a função de distância valia ≈ 0,98 na quina — quase não restringia nada justamente onde o escoamento separa.
+
+Tanto o treino quanto a inferência executam um **autoteste numérico** das BCs antes de qualquer passo; se a réplica da camada divergir da usada no treino, o script para.
+
+---
+
+## Função de Custo
+
+$$\mathcal L(\theta) = \lambda_d\,\mathcal L_{data}(\theta) + \sum_i \lambda_{p,i}\,\mathcal L_{EDP,i}(\theta)$$
+
+Cada termo é um erro quadrático médio (MSE).
+
+- **Dados** (peso global 70): compara as seis saídas com o CFD, separadamente em cinco zonas:
+
+  | Zona | Peso |
+  |---|---|
+  | Cilindro | 0,5 |
+  | Demais fronteiras | 0,5 |
+  | Entorno do cilindro (BOI_C) | 1,5 |
+  | Esteira (BOI_T) | 1,0 |
+  | Escoamento livre | 3,0 |
+
+  As zonas de fronteira têm peso baixo porque as hard constraints já impõem as BCs. O componente `v` tem peso interno 0,3; os demais, 1,0.
+- **Física** (peso 1 cada): continuidade, momento em x, y e z, transporte de k e de ω.
+
+O termo de dados pesa mais que os de física, priorizando o ajuste ao CFD de referência.
+
+---
+
+## Modelo EMA (média móvel exponencial dos pesos)
+
+Em paralelo à rede de treino, mantém-se uma segunda rede, de mesma arquitetura, cujos pesos são a média móvel exponencial dos pesos da rede de treino (Polyak; Juditsky, 1992):
+
+$$\theta_{EMA}^{(n+1)} = \beta\,\theta_{EMA}^{(n)} + (1-\beta)\,\theta^{(n+1)}, \qquad \beta = 0{,}999 \ (\text{horizonte} \approx 1.000 \text{ passos})$$
+
+- As duas redes partem dos **mesmos pesos**.
+- Só a rede de treino recebe gradientes, então a média **não interfere na otimização** — a comparação EMA × rede de treino é de uma variável dentro da mesma rodada.
+- **Validação, escolha do melhor checkpoint e inferência são feitas pelo modelo EMA.**
+
+> O EMA não é uma regularização que muda a otimização; é um **estimador** diferente a partir da mesma trajetória de pesos. Com LR constante (3×10⁻⁵) e os pesos nunca "assentando", a média tira o ruído da trajetória sem mexer no LR.
+
+---
+
+## Treinamento
+
+| Item | Configuração |
+|---|---|
+| Divisão treino/validação | Intercalada no tempo: a cada 20 instantes, 18 para treino e 2 para validação |
+| Pontos de dados | 43,2 milhões (treino) + 4,75 milhões (validação); 48 mil por instante |
+| Amostragem por instante | Cilindro 4.000 · BCs externas 12.000 · BOI_C 10.000 · BOI_T 6.000 · escoamento livre 16.000 |
+| Pontos de colocação | Pool de 144 mil em 11 sub-regiões; 24 mil sorteados por passo |
+| Lote | 48 mil pontos com dados (um instante) + 24 mil de colocação |
+| Otimizador | Adam, taxa de aprendizado constante 3×10⁻⁵, gradient clipping 5,0 |
+| Duração | 50.000 épocas × 100 passos |
+| Hardware | 1× NVIDIA A40 48 GB (cluster Mauá HPC, nó gn01), ≈ 20,5 dias |
+| Software | Python 3.11, TensorFlow 2.21, passo de treino compilado com XLA |
+| Melhor checkpoint | EMA na época 49.200 (rede de treino: 49.850) |
+
+> A rodada `ema1` foi **interrompida por manutenção do cluster** após o checkpoint da época 18.100, e **retomada** a partir desses pesos (`WARM_START_FROM` / `WARM_START_FROM_EMA`), mantendo o mesmo log e a mesma pasta de checkpoints.
 
 ---
 
 ## Estrutura do Repositório
 
 ```
-TCC/
+TCCAnaliseGMTComIA/
 ├── README.md                                  ← este arquivo
 │
-├── CFD/                                       ← simulação CFD (ground-truth)
-│   ├── SIMULACAO_CFD.txt                      ← documentação completa do setup Fluent
-│   ├── Dados/
-│   │   └── link zip dados.txt                 ← link para dataset (Google Drive, ~8.4 GB)
-│   ├── Prints Ansys/                          ← screenshots da malha e zoneamento
-│   │   ├── 0_Zonas de Detalhamento.jpg
-│   │   ├── 1_Malha Superficial.jpg
-│   │   ├── 2_Malha Hexagonal Isométrica.jpg
-│   │   └── 3_Malha Hexagonal.jpg
-│   ├── escoamento vel e pressao 4k.mp4        ← vídeo do escoamento (CFD)
-│   └── t100 escoamento final 4k.png           ← snapshot final do CFD
+├── 2o semestre/                               ← FASE 2: TURBULENTO (versão final)
+│   ├── CFD/new_sim_turb/                      ← caso de referência k-ω SST (teto μt/μ = 1e7)
+│   │   ├── HANDOFF_novo_cfd.md                ← motivação, convenções medidas, armadilhas
+│   │   ├── make_solve_csv_journal.py          ← gera o journal TUI que resolve e exporta CSV
+│   │   ├── solve_csv.slurm                    ← job de solve (teste de 20 passos → produção)
+│   │   ├── check_journal.py / check_field.py  ← validação de journal e coerência física
+│   │   ├── analise_esteira.py / esteira.png   ← verifica se o desprendimento de vórtices sobreviveu
+│   │   ├── generate_movie_cfd.py / movie.slurm← vídeos do escoamento (CFD)
+│   │   ├── geometria_malha/malha_simples_boi.msh.h5
+│   │   └── Relatório/                         ← relatório do CFD, figuras, setup.cas.h5
+│   │
+│   └── treinos_resultados/10-29_ema/          ← rodada final da PINN (SIREN + EMA)
+│       ├── pinn_ema_1029.py                   ← script de treino (Cells 1–16)
+│       ├── pinn_ema_job.slurm                 ← job SLURM do treino
+│       ├── inferencia_ema_sem_vis.py          ← inferência, métricas e figuras
+│       └── inferencia_ema1_best/
+│           ├── inferencia_ema1_ema/           ← resultados do modelo EMA (época 49.200)
+│           ├── inferencia_ema1_siren/         ← resultados da rede de treino (época 49.850)
+│           └── inferencia_ema1_comparacao/    ← EMA × rede de treino
 │
-├── pinn_codes/                                ← código-fonte da PINN
-│   ├── pinn_c_pre_banca/
-│   │   └── PINN - Artigo.ipynb                ← versão antiga (min-max anisotrópico)
-│   └── pinn_d_banca_sem1/
-│       └── pinn_normalizada.py                ← versão final (z-score isotrópico)
+├── CFD/                                       ← FASE 1: CFD laminar (ground-truth da validação)
+│   ├── SIMULACAO_CFD.txt
+│   ├── Dados/link zip dados.txt               ← link do dataset laminar (~8,4 GB)
+│   ├── Prints Ansys/
+│   └── escoamento vel e pressao 4k.mp4 / t100 escoamento final 4k.png
 │
-├── pinn_results/                              ← saídas de inferência
-│   ├── pinn_c_pre_banca/                      ← resultados versão antiga
-│   │   ├── loss_history.png
-│   │   ├── pinn_vs_cfd_scatter.png
-│   │   ├── pinn_vs_cfd_errors_hist.png
-│   │   ├── pinn_vs_cfd_xz_y*_t*s.png          ← slices CFD vs PINN
-│   │   ├── residuo_continuidade_si.png
-│   │   ├── residuo_momento_si.png
-│   │   ├── resumo_residuos_si.png
-│   │   ├── data_loss_zonas_si.png
-│   │   ├── errors_by_slice.csv
-│   │   ├── final_metrics_lastsnap.csv
-│   │   └── training_log_segregated.csv
-│   └── pinn_d_banca_sem1/                     ← resultados versão final
-│       ├── histograms/
-│       ├── loss_history/
-│       ├── scatter/
-│       ├── slices/
-│       ├── summary/
-│       │   ├── errors_by_slice.csv
-│       │   └── final_metrics_lastsnap.csv
-│       └── training_log_segregated.csv
+├── pinn_codes/                                ← FASE 1: código da PINN laminar
+│   ├── pinn_c_pre_banca/PINN - Artigo.ipynb   ← versão antiga (min-max anisotrópico)
+│   └── pinn_d_banca_sem1/pinn_normalizada.py  ← versão final laminar (z-score isotrópico)
 │
-├── scripts/                                   ← ferramentas auxiliares
+├── pinn_results/                              ← FASE 1: resultados laminares
+├── scripts/                                   ← FASE 1: ferramentas auxiliares
 │   ├── Cálculo Média e Desvio Padrão Features/
-│   │   ├── calculo_media_dp_features.py       ← gera normalization_stats.json
-│   │   └── normalization_stats.json           ← μ e σ dos 213M pontos
 │   ├── Classificação de Pontos no Domínio/
-│   │   ├── domain_points_classification.mlx   ← MATLAB Live Script
-│   │   ├── domain_points_classification.pdf   ← exportação para revisão
-│   │   ├── fig1_camadas_adjacentes.png
-│   │   ├── fig2_BOIs_volumetricos.png
-│   │   ├── fig3_freestream.png
-│   │   ├── fig4_visao_global.png
-│   │   └── fig5_contagem_por_BC.png
 │   ├── Inferência e Plots Estatísticos/
-│   │   └── inferencia_new_norm.py             ← script standalone de pós-processamento
 │   ├── Resíduos [SI]/
-│   │   ├── plot_residuos_si.py                ← converte resíduos adimensionais → SI
-│   │   ├── residuo_continuidade_si.png
-│   │   ├── residuo_momento_si.png
-│   │   ├── resumo_residuos_si.png
-│   │   └── data_loss_zonas_si.png
 │   └── Vídeo de Inferência/
-│       ├── generate_movie_2.py               ← pipeline de vídeos comparativos CFD vs PINN
-│       ├── video_xy_global_scale.mp4         ← vista superior (corte XY em z=32.5m)
-│       └── video_yz_global_scale.mp4         ← vista lateral (corte YZ em x=140m)
 │
+├── HANDOFF_treino_29-10_ema1.md               ← rastreabilidade das rodadas (sst → siren → ema)
 └── Material Suplementar Artigo/
-    └── Materiais Suplementares.pdf            ← apêndices, derivações, verificações
+    └── Materiais Suplementares.pdf            ← apêndices e verificações
 ```
-
----
-
-## Configuração CFD
-
-A simulação CFD é o ground-truth contra o qual a PINN é treinada e validada. A configuração completa está documentada em `CFD/SIMULACAO_CFD.txt`. Resumo dos pontos críticos:
-
-**Software:** ANSYS Fluent 2026 R1 (Student License — 213.146 cells = 20% do limite de 1.048.576).
-
-**Malha:** Watertight Workflow do Fluent Meshing, células poliédricas. Local sizing por face (1m no cilindro, 4–8m nas fronteiras externas), refinamento volumétrico via Bodies of Influence (4.5m no entorno do cilindro, 4.8m na esteira). Min Orthogonal Quality = 0.37, reprodutibilidade < 0.3% entre runs.
-
-**Solver:** Pressure-Based, Transient, Laminar, sem energia. Time step 0.1s, 1000 passos, 20 iterações máximas por passo.
-
-**Boundary Conditions:**
-
-| BC | Tipo | Configuração |
-|---|---|---|
-| inlet (y = 0) | velocity-inlet | 17 m/s na direção +Y |
-| outlet (y = 700) | pressure-outlet | Gauge 0 Pa |
-| cylinder_wall, cylinder_top | wall | Stationary, no-slip |
-| ground (z = 0) | wall | Stationary, no-slip |
-| lateral_min, lateral_max, top | wall | Moving Translational, 17 m/s em +Y |
-
-Os três últimos slip walls (Moving Translational) são essenciais para representar o freestream sem desenvolver camada limite artificial nas fronteiras laterais e superior.
-
-**Exportação dos snapshots:** comando TUI executado a cada time step:
-```
-/file/export/ascii "CSVs/timestep_%t.csv" no domain () no yes pressure x-velocity y-velocity z-velocity quit
-```
-Geração de 1000 arquivos `.csv`, totalizando aproximadamente 8.4 GB.
-
-**Classificação dos pontos de malha** (script MATLAB em `scripts/Classificação de Pontos no Domínio/`):
-
-| Categoria | Cells | Densidade vs freestream |
-|---|---|---|
-| Adjacente ao cilindro | 40.483 (19.0%) | — |
-| Interior do BOI Cilindro | 44.638 (20.9%) | 15.8× |
-| Interior do BOI Triangle (esteira) | 20.379 (9.6%) | 2.5× |
-| Adjacente às BCs externas | 23.961 (11.2%) | — |
-| Freestream | 83.685 (39.3%) | 1× (base) |
-
----
-
-## Arquitetura da PINN
-
-**Modelo:** MLP residual com 6 blocos de 512 neurônios, ativação tanh, ≈1.32 milhão de parâmetros. Entrada `(x, y, z, t)` ∈ ℝ⁴, saída `(u, v, w, P)` ∈ ℝ⁴. A versão final usa 512 neurônios por bloco; uma variante anterior com 256 neurônios (≈331 mil parâmetros) foi usada nas primeiras runs e produz resultados próximos, porém ligeiramente inferiores nas componentes mais difíceis (w, u).
-
-> **Nota de reprodutibilidade.** O script `pinn_codes/pinn_d_banca_sem1/pinn_normalizada.py` neste repositório está configurado com `n_neurons=256` na chamada de `build_pinn(...)`. Para reproduzir a arquitetura final de 512 neurônios reportada acima, ajuste esse parâmetro para `n_neurons=512` antes de treinar.
-
-**Normalização (versão `pinn_d_banca_sem1`).** Esquema híbrido cuidadosamente calibrado:
-
-| Quantidade | Tipo | Parâmetros |
-|---|---|---|
-| Coords x, y, z | z-score isotrópico | μ por eixo, σ_iso = 101.234 m comum a todos |
-| Tempo t | z-score | μ_t = 50.05 s, σ_t = 28.867 s |
-| Saídas u, w | min-max simétrico | V_REF = 5 m/s |
-| Saída v | z-score | μ_v = 14.32 m/s, σ_v = 7.40 m/s |
-| Saída P | z-score | μ_P = −32.79 Pa, σ_P = 98.41 Pa |
-
-A escolha de σ_iso espacialmente isotrópico é fundamental: ela preserva a geometria circular do cilindro no espaço normalizado, o que é requisito para que a `HardConstraintLayer` opere corretamente sobre as distâncias geométricas. O esquema híbrido nas saídas decorre da assimetria estatística de `v` (com média não-nula devido ao escoamento ser predominantemente em +Y) e de `P` (gauge com offset).
-
-**HardConstraintLayer.** Impõe as condições de contorno arquiteturalmente via ansatz multiplicativo, eliminando o termo de boundary loss e garantindo BCs exatas. Para `u, w` (sem offset) a forma é `u_pred · D_velocity(x, y, z)`; para `v, P` (com offset) o ansatz opera em coordenadas físicas antes de renormalizar, evitando que `v_norm = 0` seja interpretado como `v_phys = μ_v ≠ 0`.
-
-**Loss function.** Combinação ponderada de:
-- Data loss (MSE em pontos do CFD, peso 70, com sub-pesos por zona)
-- Resíduo da continuidade `∇ · V = 0` (peso 1)
-- Resíduos das três equações de momento de Navier-Stokes (peso 1 cada)
-
-**Treino.** Adam optimizer, learning rate constante 3×10⁻⁵, batch size 48.000, gradient clipping com threshold 1.0. 43.2 milhões de pontos de treino (900 snapshots) + 4.7 milhões de validação (99 snapshots retidos). A arquitetura de 512 neurônios foi treinada por milhares de épocas até saturação da loss de validação (melhor val_loss em torno de 0.019); o tempo de treino na arquitetura de 256 neurônios foi de aproximadamente 5h50min por 1000 épocas em 1 GPU NVIDIA A40, e a de 512 é proporcionalmente mais custosa por época.
 
 ---
 
@@ -242,139 +335,211 @@ A escolha de σ_iso espacialmente isotrópico é fundamental: ela preserva a geo
 
 ```
 Python 3.11
-TensorFlow 2.21
+TensorFlow 2.21 (com CUDA/cuDNN; o treino usa XLA)
 NumPy, Pandas, Matplotlib, SciPy
-Acesso a GPU (recomendado A40 ou equivalente para o treino completo)
+ANSYS Fluent 2025 R2 (somente para regenerar o CFD)
+GPU com ≥ 40 GB (o treino de referência usou 1× NVIDIA A40 48 GB)
+ffmpeg (somente para os vídeos)
 ```
 
-### Pipeline completo
+> **Caminhos.** Os scripts foram escritos para o cluster Mauá HPC e usam caminhos absolutos. Antes de rodar, ajuste:
+> - no treino, `CFD_DIR` e `TRAIN_DIR` (Cell 3 de `pinn_ema_1029.py`);
+> - na inferência, `TREINO_DIR` e o dicionário `RUNS` (seção 1 de `inferencia_ema_sem_vis.py`);
+> - nos `.slurm`, as linhas `cd` e `--output`.
 
-**1. Obtenção do dataset.** Veja a seção [Acesso aos Dados](#acesso-aos-dados) abaixo.
+### 1. Simulação CFD (opcional, se já tiver os CSVs)
 
-**2. Geração das estatísticas de normalização.** Executar uma vez sobre o dataset completo:
 ```bash
-cd scripts/Cálculo\ Média\ e\ Desvio\ Padrão\ Features/
-python calculo_media_dp_features.py
+cd "2o semestre/CFD/new_sim_turb"
+sbatch probe_mesh.slurm                 # confere zonas, contagem e qualidade da malha
+python make_solve_csv_journal.py        # gera o journal de solve + exportação
+python check_journal.py JOURNAL_solve_csv
+sbatch solve_csv.slurm 20               # TESTE: 20 passos → results_test/
+sbatch solve_csv.slurm 1000             # PRODUÇÃO: só após o teste provar que o teto 1e7 pegou
+python check_field.py results/csv/t_01000.csv   # o campo é fisicamente coerente?
+python analise_esteira.py results               # o desprendimento de vórtices sobreviveu?
 ```
-Saída: `normalization_stats.json` com μ e σ de todas as features sobre os 213 milhões de pontos. Este arquivo já está disponível no repositório.
 
-**3. Treino da PINN.**
+### 2. Treino da PINN
+
 ```bash
-cd pinn_codes/pinn_d_banca_sem1/
-python pinn_normalizada.py
+cd "2o semestre/treinos_resultados/10-29_ema"
+mkdir -p logs                           # o SLURM precisa da pasta antes de abrir o .out
+sbatch pinn_ema_job.slurm               # ou: python -u pinn_ema_1029.py
 ```
-Configurações relevantes no topo do script:
-- `TEST_MODE = True`: usa 40 snapshots subamostrados (treino rápido, ~30min em A40, para sanity-check)
-- `TEST_MODE = False`: usa os 999 snapshots completos (~6h em A40, resultado de produção)
 
-Saídas geradas durante o treino:
-- `training_log_segregated.csv` — log de loss por época
-- `pinn_checkpoints_segregated/pinn_segregated_ep000XXX.weights.h5` — checkpoints a cada 50 épocas
-- `pinn_checkpoints_segregated/pinn_best_segregated.weights.h5` — melhor val_loss
+O modo é escolhido por `DEBUG_MODE` (Cell 15): `"fast"` (5 ép., teste), `"calibration"` (20 ép., mede tempo/época), `"intermediate"` (500), `"medium"` (1.000), `"full"` (50.000, produção). Use `TEST_MODE = True` (Cell 3) para uma amostra pequena dos snapshots. Para treinar do zero, desative o warm start na Cell 3.
 
-**4. Inferência e plots de pós-processamento.**
+Saídas em `saida/`: `historico/training_log_ema1.csv`; `pinn_ema1_checkpoints/` (checkpoints `_siren_` e `_ema_` a cada 100 épocas, mais os `_best`); `pinn_ema1.metadata.json` (normalização, arquitetura e flags — a inferência lê e confere).
+
+### 3. Inferência, métricas e figuras
+
 ```bash
-cd scripts/Inferência\ e\ Plots\ Estatísticos/
-python inferencia_new_norm.py
+python inferencia_ema_sem_vis.py --list                     # lista checkpoints
+python inferencia_ema_sem_vis.py --rede ambas               # EMA + rede de treino + comparação
+python inferencia_ema_sem_vis.py --rede ema --checkpoint <arquivo>.weights.h5
+python inferencia_ema_sem_vis.py --rede ambas --diff-slices # + slices da diferença EMA − treino
+python inferencia_ema_sem_vis.py --times 10,30,58,100 --plane xz
+python inferencia_ema_sem_vis.py --selftest-only            # só o autoteste das hard constraints
 ```
-Gera scatter plots, histogramas de erro, slices 2D do domínio (CFD vs PINN) em múltiplos tempos físicos, e tabela quantitativa de métricas. Por padrão usa o checkpoint mais recente; pode-se especificar via `--checkpoint`.
 
-**5. Plots de resíduos físicos em unidades SI.**
-```bash
-cd scripts/Resíduos\ \[SI\]/
-python plot_residuos_si.py /caminho/para/training_log_segregated.csv
-```
-Converte os resíduos adimensionais armazenados no log para unidades físicas (`1/s` para continuidade, `N/m³` para momento), permitindo interpretação dimensional dos termos da PDE.
+Gera, por rede: `slices/`, `scatter/`, `histograms/`, `loss_history/`, e `summary/final_metrics_snapshot.csv` (MAE, RMSE, bias, R², r e MAP, lineares e log). Com `--rede ambas`, gera também a pasta de comparação EMA × treino.
 
-**6. Geração dos vídeos comparativos CFD vs PINN.**
-```bash
-cd scripts/Vídeo\ de\ Inferência/
-python generate_movie_2.py
-```
-Gera vídeos lado a lado (CFD vs PINN) da evolução temporal do escoamento em dois cortes do domínio: vista superior (plano XY em z = 32.5 m, meio da altura do cilindro) e vista lateral (plano YZ em x = 140 m, plano de simetria). Cada quadro tem layout 2×2 — colunas CFD e PINN, linhas magnitude da velocidade |V| e pressão P — com colormap `jet` e o cilindro marcado por contorno tracejado preto sobre interior cinza. A vista superior é exibida deitada (eixo y na horizontal acompanhando o escoamento, eixo x na vertical) para casar a orientação com a vista lateral.
+### Fase 1 (laminar)
 
-O pipeline opera em quatro fases, todas com cache em disco:
-- **Fase 1** — interpola os snapshots CFD para as grades 2D regulares (cache em `.npy`, ~12 min, executada uma vez).
-- **Fase 2** — calcula as escalas de cor globais (percentis 1/99 dos dados reais).
-- **Fase 3a** — infere a PINN nas grades e salva em cache `.npy` (executada uma vez).
-- **Fase 3b** — renderiza os quadros PNG a partir dos caches.
-- **Fase 4** — compila os MP4 com `ffmpeg`.
-
-Flags úteis para reaproveitar caches e evitar recomputar tudo a cada ajuste visual:
-```bash
-# Pula a interpolação CFD (Fase 1), se o cache já existe:
-python generate_movie_2.py --skip-cache
-
-# Só REPLOTAR (ajuste estético), sem reinterpolar nem reinferir:
-python generate_movie_2.py --skip-cache --skip-inference
-
-# Teste rápido com poucos quadros antes do batch completo:
-python generate_movie_2.py --test-mode
-```
-A separação entre inferência (Fase 3a) e plotagem (Fase 3b) é proposital: o gargalo de tempo é a renderização do matplotlib, não a inferência, então cachear a inferência permite refazer apenas a plotagem em poucos minutos quando se ajusta escala, orientação ou cores.
-
-> **Requisito.** O `ffmpeg` precisa estar instalado no ambiente (`conda install -c conda-forge ffmpeg`). Os comandos já incluem o filtro `scale=trunc(iw/2)*2:trunc(ih/2)*2` para garantir dimensões pares exigidas pelo codec libx264.
+Instruções completas em [Fase 1](#fase-1--validação-laminar-arquivo).
 
 ---
 
 ## Acesso aos Dados
 
-O dataset CFD completo (1000 snapshots × 213.146 cells, ~8.4 GB compactado) está disponível via Google Drive devido ao tamanho. O link público está em `CFD/Dados/link zip dados.txt`. Cada arquivo tem o nome `timestep-NNNN.csv` com as colunas:
+- **Dataset turbulento (Fase 2):** 1.000 snapshots × 211.579 células, mais derivadas, dados de parede e metadata.
+  > ⚠️ **TODO:** adicionar o link público do dataset turbulento (ex.: `2o semestre/CFD/new_sim_turb/Dados/link.txt`).
+- **Dataset laminar (Fase 1):** 1.000 snapshots × 213.146 células, ~8,4 GB compactado. Link em `CFD/Dados/link zip dados.txt`.
 
-```
-cellnumber, x-coordinate, y-coordinate, z-coordinate, pressure, x-velocity, y-velocity, z-velocity
-```
-
-Após download, descompactar para `/caminho/local/CSVs/` e ajustar a variável `SNAPSHOT_DIR` no script de treino e nos scripts de inferência.
+Os arquivos `.cas.h5` e `.msh.h5` da rodada turbulenta estão no repositório e permitem regenerar o CFD com o Fluent.
 
 ---
 
 ## Limitações Conhecidas
 
-A documentação honesta das limitações é parte central da metodologia deste trabalho. As principais ressalvas:
+1. **Geometria simplificada.** O GMT é representado por um cilindro sobre solo plano, sem detalhes estruturais, sem a abertura da cúpula e sem o relevo do sítio (Las Campanas).
 
-**1. Regime físico simplificado.** A simulação CFD foi rodada em regime laminar mesmo com Re ≈ 6.3×10⁸ — fisicamente turbulento. Esta escolha foi metodológica: priorizar reprodutibilidade da pipeline PINN sobre fidelidade fenomenológica. Como consequência, o resultado tende a Euler invíscido e a esteira de von Kármán característica não é capturada fielmente. Para aplicações reais, seria necessário usar LES ou DES.
+2. **Validação mede interpolação, não extrapolação.** A divisão intercalada (18/2 a cada 20 instantes) deixa cada instante de validação a 0,1–0,2 s de um instante de treino. Mede a suavidade da solução no tempo, não a capacidade de prever instantes fora da janela simulada. O script já tem um modo de validação por blocos (`VAL_MODE`).
 
-**2. Domínio downstream curto.** A esteira tem apenas ~9D de comprimento disponível (cilindro em y = 200m, outlet em y = 700m). Para von Kármán plenamente desenvolvida recomenda-se 15–20D.
+3. **Baixa sensibilidade a k muito pequeno.** A representação logarítmica de `k`, com piso que evita ln 0, torna a rede pouco sensível a k < 10⁻³ m²/s², onde a turbulência é praticamente nula.
 
-**3. Sem inflation layers.** Para problemas turbulentos reais, faltaria malha estruturada nas primeiras camadas das paredes para resolver y⁺.
+4. **ν_t derivado tem erro relativo maior.** A rede não prevê ν_t: ele é calculado pela fórmula do SST a partir de k, ω e S. Em escala linear o ajuste é bom (MAP ≈ 8,5 %); em log₁₀ o R² cai para ≈ 0,70. A causa provável é o ramo do limitador de cisalhamento, sensível às derivadas da velocidade junto às paredes.
 
-**4. Estudo de independência de malha não formalizado.** A escolha da malha v5 (213k cells) foi baseada em iteração informal entre 6 versões. Para publicação científica formal seria necessário gerar três malhas em fator √2 de refinamento e comparar grandezas integrais (C_d, C_l, St) — verificação clássica de convergência GCI.
+5. **Turbulência de entrada decai quase imediatamente.** Com TI = 5 % e μ_t/μ = 10, a turbulência imposta no inlet decai em fração de milímetro. Na prática, toda a turbulência é gerada pelo cilindro e pelo solo. Um sítio real exigiria um perfil de camada limite atmosférica no inlet.
 
-**5. Treino com V∞ único.** A PINN foi treinada com um único valor de V∞ = 17 m/s. Para usar como surrogate paramétrico (variando velocidade), seria necessário treinar em múltiplos valores ou tornar V∞ um input adicional da rede.
+6. **Funções de parede.** O CFD usa funções de parede (y⁺ ~ 10⁴, sem inflation layers). Os resíduos das EDPs são mascarados na primeira camada, e k e ω junto às paredes vêm apenas dos dados.
 
-**6. Artefato numérico na aresta superior do cilindro.** A função `smooth_max` da `HardConstraintLayer` não vai estritamente a zero na curva de medida zero correspondente à aresta circular do topo do cilindro (interseção entre superfície lateral e topo). O resultado é uma pequena região com BC imperfeita, visualmente quase imperceptível e sem impacto mensurável no aprendizado. Documentado em detalhe no material suplementar.
+7. **Estudo formal de independência de malha não realizado.** Sem refinamento sistemático (GCI com três malhas) nem comparação de C_d, C_l, St.
 
-**7. Validação fenomenológica limitada.** As métricas reportadas comparam a PINN contra o CFD, não contra dados experimentais. Por construção, a PINN herda todos os erros e simplificações do CFD usado como ground-truth.
+8. **Velocidade de vento única.** Treinada só com V∞ = 17 m/s; não funciona como surrogate paramétrico.
+
+9. **Validação contra CFD, não contra experimento.** A PINN herda as hipóteses e os erros do modelo URANS k-ω SST usado como referência.
+
+10. **Custo de treino.** ~20,5 dias em uma A40 para um único caso. O ganho frente ao CFD aparece na inferência repetida ou num modelo paramétrico que substitua várias simulações.
+
+---
+
+## Trabalhos Futuros
+
+- Incluir **V∞ como entrada da rede** e treinar com várias velocidades, para um único modelo representar diferentes condições de vento.
+- Usar **geometrias mais próximas da real**, com a estrutura do telescópio e o relevo da montanha, e uma **entrada de vento com plano inclinado** (maior fidelidade ao relevo do GMT).
+- **Validar por extrapolação temporal**, com blocos contíguos retidos ou simulações mais longas.
+- Usar as derivadas exportadas (`deriv/`) para medir o **piso de resíduo do próprio CFD** (separar o erro de discretização do solver do erro da rede).
+- Impor um **perfil de camada limite atmosférica** no inlet.
+
+---
+
+## Fase 1 — Validação Laminar (arquivo)
+
+<details>
+<summary><b>Clique para expandir: configuração, métricas e pipeline da fase laminar</b></summary>
+
+### Propósito
+
+O CFD foi rodado em regime **laminar**, mesmo com Re ≈ 6,3×10⁷ (fisicamente turbulento), como escolha metodológica: validar a pipeline da PINN (normalização, hard constraints, amostragem estratificada, resíduos e pós-processamento) sem a interferência de um modelo de turbulência. A fidelidade fenomenológica ficou para a Fase 2.
+
+### CFD laminar
+
+- **Software e malha:** ANSYS Fluent 2026 R1 (Student). 213.146 células poliédricas (Watertight Workflow), com refino por Bodies of Influence.
+- **Solver:** Pressure-Based, transiente, laminar, Δt = 0,1 s, 1.000 passos.
+- **Contornos:** os mesmos da Fase 2, sem as grandezas turbulentas.
+- **Documentação:** setup completo em `CFD/SIMULACAO_CFD.txt`.
+
+### Métricas finais — `pinn_d_banca_sem1` (t = 100 s, n = 213.146)
+
+Arquitetura: MLP residual, 6 × 512, `tanh`.
+
+| Var | MAE | RMSE | Bias | r | R² | Acc(10%) | Acc(20%) |
+|---|---|---|---|---|---|---|---|
+| u | 0,29 m/s | 0,67 m/s | +0,016 | 0,986 | 0,971 | 96,4 % | 99,2 % |
+| v | 0,43 m/s | 0,89 m/s | +0,031 | 0,993 | 0,986 | 94,5 % | 98,5 % |
+| w | 0,25 m/s | 0,60 m/s | −0,010 | 0,965 | 0,929 | 97,1 % | 99,4 % |
+| \|V\| | 0,41 m/s | 0,80 m/s | +0,045 | 0,990 | 0,979 | 94,9 % | 99,0 % |
+| P | 2,89 Pa | 6,66 Pa | +0,205 | 0,996 | 0,993 | 97,2 % | 99,3 % |
+
+Acc(X%) é o percentual de pontos com erro absoluto menor que X% da escala física: V∞ para velocidades e ½ρV∞² ≈ 177 Pa para a pressão.
+
+> As métricas da Fase 1 e da Fase 2 **não são diretamente comparáveis**: dados de referência, malhas e física são diferentes. Ainda assim, a PINN turbulenta reduz o MAE em todas as variáveis de escoamento.
+
+### Evolução metodológica da fase laminar
+
+| Versão | Normalização | Resultado |
+|---|---|---|
+| `pinn_c_pre_banca` | Min-max anisotrópico | r(u) ≈ 0, r(v) = 0,33, r(P) = 0,90, bias em v = −9,5 m/s |
+| `pinn_d_banca_sem1` | z-score isotrópico + esquema híbrido nas saídas | r ≥ 0,965 em todas as variáveis, bias praticamente nulo |
+
+A migração resolveu três problemas: **modo trivial em u e w** (a versão antiga colapsava para u ≈ 0 e w ≈ 0); **bias sistemático em v** (subestimava v em ~9 m/s); **cilindro deformado** (a normalização anisotrópica transformava o cilindro numa elipse de razão 3,16:1, comprometendo a `HardConstraintLayer`).
+
+As evidências de aprendizado real (generalização temporal, loss de validação monotônica, resíduos em pontos sem rótulo, histogramas centrados, estruturas físicas emergentes) estão em `Material Suplementar Artigo/Materiais Suplementares.pdf`.
+
+### Pipeline laminar
+
+```bash
+# 1. Estatísticas de normalização (o JSON já está no repositório)
+cd "scripts/Cálculo Média e Desvio Padrão Features" && python calculo_media_dp_features.py
+
+# 2. Treino (TEST_MODE = True para sanity-check rápido)
+#    Atenção: o script está com n_neurons=256; use 512 para reproduzir as métricas acima
+cd pinn_codes/pinn_d_banca_sem1 && python pinn_normalizada.py
+
+# 3. Inferência e plots
+cd "scripts/Inferência e Plots Estatísticos" && python inferencia_new_norm.py
+
+# 4. Resíduos em unidades SI
+cd "scripts/Resíduos [SI]" && python plot_residuos_si.py /caminho/para/training_log_segregated.csv
+
+# 5. Vídeos comparativos CFD × PINN (requer ffmpeg)
+cd "scripts/Vídeo de Inferência" && python generate_movie.py [--skip-cache] [--skip-inference] [--test-mode]
+```
+
+Os CSVs laminares (`timestep-NNNN.csv`) têm as colunas: `cellnumber, x-coordinate, y-coordinate, z-coordinate, pressure, x-velocity, y-velocity, z-velocity`. Após o download, ajuste `SNAPSHOT_DIR` nos scripts.
+
+</details>
 
 ---
 
 ## Referências
 
-**Software**
-- ANSYS Fluent 2026 R1
-- TensorFlow 2.21
-- ANSYS DesignModeler e Fluent Meshing (Watertight Workflow)
+- ABADI, M. et al. TensorFlow: a system for large-scale machine learning. *OSDI*, 2016.
+- ANSYS, Inc. *Ansys Fluent Theory Guide*, Release 2025 R2, 2025.
+- BAYDIN, A. G. et al. Automatic differentiation in machine learning: a survey. *JMLR*, v. 18, n. 153, 2018.
+- GLOROT, X.; BENGIO, Y. Understanding the difficulty of training deep feedforward neural networks. *AISTATS*, 2010.
+- KARNIADAKIS, G. E. et al. Physics-informed machine learning. *Nature Reviews Physics*, v. 3, p. 422–440, 2021.
+- KINGMA, D. P.; BA, J. Adam: a method for stochastic optimization. *ICLR*, 2015.
+- MACMYNOWSKI, D. G.; ANDERSEN, T. Wind buffeting of large telescopes. *Applied Optics*, v. 49, n. 4, p. 625, 2010.
+- POLYAK, B. T.; JUDITSKY, A. B. Acceleration of stochastic approximation by averaging. *SIAM J. Control Optim.*, v. 30, n. 4, p. 838–855, 1992.
+- RAISSI, M.; PERDIKARIS, P.; KARNIADAKIS, G. E. Physics-informed neural networks. *J. Comput. Phys.*, v. 378, p. 686–707, 2019.
+- SHARMA, P. et al. A review of physics-informed machine learning in fluid mechanics. *Energies*, v. 16, n. 5, 2023.
+- SITZMANN, V. et al. Implicit neural representations with periodic activation functions. *NeurIPS*, 2020.
+- SUN, L. et al. Surrogate modeling for fluid flows based on physics-constrained deep learning without simulation data. *CMAME*, v. 361, 112732, 2020.
+- VOGIATZIS, K. et al. Computational fluid dynamics modeling of GMT. *Proc. SPIE*, 2018.
 
-**Hardware**
-- Cluster Mauá HPC, nó gn01 (3× NVIDIA A40 48GB)
-- Workstation local: Intel i5-11400H, 6 cores físicos, MPI Intel
-
-**Documentação técnica complementar**
-- `CFD/SIMULACAO_CFD.txt` — setup completo do Fluent (geometria, malha, BCs, solver, exportação)
-- `Material Suplementar Artigo/Materiais Suplementares.pdf` — derivações matemáticas, verificação de aprendizado, sanity checks
-- `scripts/Classificação de Pontos no Domínio/domain_points_classification.pdf` — taxonomia geométrica dos pontos
+**Infraestrutura:** cluster Mauá HPC, nó gn01 (3× NVIDIA A40 48 GB).
 
 ---
 
 ## Citação
 
-Se este trabalho for útil para sua pesquisa, considere citá-lo. A referência bibliográfica completa será adicionada após a defesa.
+```bibtex
+@misc{friedrich2026gmtpinn,
+  title        = {An{\'a}lise de Escoamento do Ar no Telesc{\'o}pio Gigante de Magalh{\~a}es Usando IA},
+  author       = {Friedrich, Konrad Souza and Saito, Taynah Tamie Masunaga and Moraes, Thiago Correa e Silva de and Bonilha, Yasmin Pacheco Gil},
+  year         = {2026},
+  howpublished = {Trabalho de Conclus{\~a}o de Curso, Centro Universit{\'a}rio do Instituto Mau{\'a} de Tecnologia},
+  note         = {Orientadores: Eduardo Lobo Lustosa Cabral e Rodrigo Alvite Romano}
+}
+```
 
 ## Licença
 
-Este repositório é parte de um Trabalho de Conclusão de Curso. O uso do código e dos dados está sujeito às políticas da instituição e aos termos da licença ANSYS Student usada para a geração do CFD.
+Este repositório é parte de um Trabalho de Conclusão de Curso. O uso do código e dos dados está sujeito às políticas da instituição e aos termos das licenças ANSYS usadas na geração do CFD.
 
 ## Contato
 
-Para questões técnicas ou colaborações, abrir uma issue neste repositório.
+Para questões técnicas ou colaborações, abra uma *issue* neste repositório. Trabalho relacionado às atividades do Núcleo de Sistemas Eletrônicos Embarcados (NSEE) do IMT, que participa de projetos associados ao GMT.
