@@ -20,6 +20,7 @@ Avaliação de **Physics-Informed Neural Networks (PINNs)** como modelo substitu
 - [Função de Custo](#função-de-custo)
 - [Modelo EMA](#modelo-ema-média-móvel-exponencial-dos-pesos)
 - [Treinamento](#treinamento)
+- [Custo Computacional: CFD vs. PINN](#custo-computacional-cfd-vs-pinn)
 - [Estrutura do Repositório](#estrutura-do-repositório)
 - [Como Reproduzir](#como-reproduzir)
 - [Acesso aos Dados](#acesso-aos-dados)
@@ -278,11 +279,32 @@ $$\theta_{EMA}^{(n+1)} = \beta\,\theta_{EMA}^{(n)} + (1-\beta)\,\theta^{(n+1)}, 
 
 ---
 
+## Custo Computacional: CFD vs. PINN
+
+A comparação de custo entre o método tradicional (CFD por volumes finitos, com URANS k-ω SST) e o método avaliado (PINN com SIREN + EMA) é apresentada em um documento complementar:
+
+**[Custo computacional: CFD (URANS k-ω SST) vs. PINN](custo_computacional_CFD_vs_PINN.md)**
+
+O documento analisa separadamente o custo de simulação CFD, treinamento da PINN e inferência, usando notação assintótica (*big-O*) e os parâmetros efetivamente utilizados neste projeto. A síntese é:
+
+| Etapa | Complexidade assintótica | Principal fator de escala |
+|---|---|---|
+| CFD — simulação | `O(k_it · N · T)` | Iterações do solver × células × passos de tempo |
+| PINN — treinamento | `O(E · S · c · B · L · W²)` | Iterações de treino × pontos por iteração × tamanho da rede |
+| PINN — inferência | `O(M · L · W²)` | Pontos avaliados × tamanho da rede |
+
+No caso de referência, a simulação CFD levou aproximadamente **41 minutos em 32 processos**, enquanto o treinamento completo da PINN levou aproximadamente **20,5 dias em uma NVIDIA A40**. Em contrapartida, depois de treinada, a rede avalia novos campos por *forward pass*, em milissegundos a segundos, conforme o lote avaliado.
+
+A comparação evidencia a troca entre um custo inicial elevado de treinamento e um custo marginal baixo de inferência. Portanto, a vantagem computacional da PINN depende da reutilização do modelo em múltiplas consultas; o treinamento não é mais barato que uma simulação CFD isolada. As hipóteses, estimativas de memória, parâmetros e ressalvas da análise estão detalhados no documento complementar.
+
+---
+
 ## Estrutura do Repositório
 
 ```
 TCCAnaliseGMTComIA/
 ├── README.md                                  ← este arquivo
+├── custo_computacional_CFD_vs_PINN.md         ← análise de complexidade e custos CFD × PINN
 │
 ├── 2o semestre/                               ← FASE 2: TURBULENTO (versão final)
 │   ├── CFD/new_sim_turb/                      ← caso de referência k-ω SST (teto μt/μ = 1e7)
@@ -421,7 +443,7 @@ Os arquivos `.cas.h5` e `.msh.h5` da rodada turbulenta estão no repositório e 
 
 9. **Validação contra CFD, não contra experimento.** A PINN herda as hipóteses e os erros do modelo URANS k-ω SST usado como referência.
 
-10. **Custo de treino.** ~20,5 dias em uma A40 para um único caso. O ganho frente ao CFD aparece na inferência repetida ou num modelo paramétrico que substitua várias simulações.
+10. **Custo de treino.** ~20,5 dias em uma A40 para um único caso. O ganho frente ao CFD aparece na inferência repetida ou num modelo paramétrico que substitua várias simulações. A análise assintótica e a discussão de amortização estão em [Custo Computacional: CFD vs. PINN](custo_computacional_CFD_vs_PINN.md).
 
 ---
 
